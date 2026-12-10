@@ -1,4 +1,7 @@
+import html
+
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from database.user_settings_helper import get_user_settings, update_user_settings
 
@@ -152,7 +155,7 @@ async def settings_callback_handler(client: Client, callback_query: CallbackQuer
         await callback_query.answer()
     
     elif data == "settings_caption_clear":
-        update_user_settings(user_id, {"custom_caption": None, "caption_entities": None})
+        update_user_settings(user_id, {"custom_caption": None, "caption_entities": None, "custom_caption_html": False})
         settings = get_user_settings(user_id)
         await callback_query.message.edit_text(
             get_settings_status_text(settings),
@@ -303,21 +306,26 @@ async def show_upload_type_menu(callback_query, settings):
 
 async def show_caption_menu(callback_query, settings):
     """Show caption configuration menu"""
-    caption_preview = settings.get('custom_caption', 'Not set')
-    if caption_preview and len(caption_preview) > 100:
-        caption_preview = caption_preview[:100] + "..."
-    
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ Set Caption", callback_data="settings_caption_set")],
-        [InlineKeyboardButton("❌ Clear Caption", callback_data="settings_caption_clear")] if settings.get('custom_caption') else [],
-        [InlineKeyboardButton("🔙 Back", callback_data="settings_main")]
-    ])
-    
+    caption = settings.get('custom_caption')
+    if caption:
+        if settings.get('custom_caption_html'):
+            preview = caption if len(caption) <= 600 else html.escape(caption[:600] + "...", quote=False)
+        else:
+            preview = html.escape(caption[:600], quote=False)
+    else:
+        preview = "Not set"
+
+    rows = [[InlineKeyboardButton("✏️ Set Caption", callback_data="settings_caption_set")]]
+    if caption:
+        rows.append([InlineKeyboardButton("❌ Clear Caption", callback_data="settings_caption_clear")])
+    rows.append([InlineKeyboardButton("🔙 Back", callback_data="settings_main")])
+
     await callback_query.message.edit_text(
-        f"✏️ **Custom Caption**\n\n"
-        f"**Current Caption:**\n{caption_preview}\n\n"
-        f"Variables: `{{filename}}`, `{{size}}`, `{{extension}}`, `{{caption}}`",
-        reply_markup=keyboard
+        f"✏️ <b>Custom Caption</b>\n\n"
+        f"<b>Current Caption:</b>\n{preview}\n\n"
+        f"Variables: <code>{{filename}}</code>, <code>{{size}}</code>, <code>{{extension}}</code>, <code>{{caption}}</code>",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=ParseMode.HTML,
     )
     await callback_query.answer()
 
@@ -348,33 +356,31 @@ async def show_thumbnail_menu(callback_query, settings):
 
 async def show_prefix_suffix_menu(callback_query, settings):
     """Show prefix/suffix configuration menu"""
-    prefix = settings.get('filename_prefix', 'Not set')
-    suffix = settings.get('filename_suffix', 'Not set')
-    
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("➕ Set Prefix", callback_data="settings_prefix_set"),
-            InlineKeyboardButton("➕ Set Suffix", callback_data="settings_suffix_set")
-        ],
-        [
-            InlineKeyboardButton("❌ Clear Prefix", callback_data="settings_prefix_clear") if settings.get('filename_prefix') else InlineKeyboardButton("", callback_data="none"),
-            InlineKeyboardButton("❌ Clear Suffix", callback_data="settings_suffix_clear") if settings.get('filename_suffix') else InlineKeyboardButton("", callback_data="none")
-        ],
-        [InlineKeyboardButton("🔙 Back", callback_data="settings_main")]
-    ])
-    
-    # Filter out empty buttons
-    keyboard.inline_keyboard[1] = [btn for btn in keyboard.inline_keyboard[1] if btn.text]
-    if not keyboard.inline_keyboard[1]:
-        keyboard.inline_keyboard.pop(1)
-    
+    prefix = settings.get('filename_prefix') or 'Not set'
+    suffix = settings.get('filename_suffix') or 'Not set'
+
+    clear_row = []
+    if settings.get('filename_prefix'):
+        clear_row.append(InlineKeyboardButton("❌ Clear Prefix", callback_data="settings_prefix_clear"))
+    if settings.get('filename_suffix'):
+        clear_row.append(InlineKeyboardButton("❌ Clear Suffix", callback_data="settings_suffix_clear"))
+
+    rows = [[
+        InlineKeyboardButton("➕ Set Prefix", callback_data="settings_prefix_set"),
+        InlineKeyboardButton("➕ Set Suffix", callback_data="settings_suffix_set")
+    ]]
+    if clear_row:
+        rows.append(clear_row)
+    rows.append([InlineKeyboardButton("🔙 Back", callback_data="settings_main")])
+
     await callback_query.message.edit_text(
-        f"📝 **Filename Prefix & Suffix**\n\n"
-        f"**Prefix:** `{prefix}`\n"
-        f"**Suffix:** `{suffix}`\n\n"
+        f"📝 <b>Filename Prefix &amp; Suffix</b>\n\n"
+        f"<b>Prefix:</b> <code>{html.escape(prefix, quote=False)}</code>\n"
+        f"<b>Suffix:</b> <code>{html.escape(suffix, quote=False)}</code>\n\n"
         f"Spaces are added automatically.\n"
-        f"Example: `[VIP] filename HD.pdf`",
-        reply_markup=keyboard
+        f"Example: <code>[VIP] filename HD.pdf</code>",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=ParseMode.HTML,
     )
     await callback_query.answer()
 
@@ -397,47 +403,47 @@ async def show_replace_words_menu(callback_query, settings):
 
 async def show_caption_replace_menu(callback_query, settings):
     """Show caption replacement configuration"""
-    rules = settings.get('caption_replacements', 'Not set')
-    if rules and len(rules) > 100:
-        rules = rules[:100] + "..."
-    
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ Set Rules", callback_data="settings_caption_replace_set")],
-        [InlineKeyboardButton("❌ Clear Rules", callback_data="settings_caption_replace_clear")] if settings.get('caption_replacements') else [],
-        [InlineKeyboardButton("🔙 Back", callback_data="settings_replace_words")]
-    ])
-    
+    rules = settings.get('caption_replacements') or 'Not set'
+    if len(rules) > 300:
+        rules = rules[:300] + "..."
+
+    rows = [[InlineKeyboardButton("✏️ Set Rules", callback_data="settings_caption_replace_set")]]
+    if settings.get('caption_replacements'):
+        rows.append([InlineKeyboardButton("❌ Clear Rules", callback_data="settings_caption_replace_clear")])
+    rows.append([InlineKeyboardButton("🔙 Back", callback_data="settings_replace_words")])
+
     await callback_query.message.edit_text(
-        f"🔄 **Caption Word Replacements**\n\n"
-        f"**Current Rules:**\n`{rules}`\n\n"
-        f"Format: `old:new | old2:new2 | remove`",
-        reply_markup=keyboard
+        f"🔄 <b>Caption Word Replacements</b>\n\n"
+        f"<b>Current Rules:</b>\n<code>{html.escape(rules, quote=False)}</code>\n\n"
+        f"Format: <code>old:new | old2:new2 | remove</code>",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=ParseMode.HTML,
     )
     await callback_query.answer()
 
 
 async def show_filename_replace_menu(callback_query, settings):
     """Show filename replacement configuration"""
-    rules = settings.get('filename_replacements', 'Not set')
-    if rules and len(rules) > 100:
-        rules = rules[:100] + "..."
-    
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ Set Rules", callback_data="settings_filename_replace_set")],
-        [InlineKeyboardButton("❌ Clear Rules", callback_data="settings_filename_replace_clear")] if settings.get('filename_replacements') else [],
-        [InlineKeyboardButton("🔙 Back", callback_data="settings_replace_words")]
-    ])
-    
+    rules = settings.get('filename_replacements') or 'Not set'
+    if len(rules) > 300:
+        rules = rules[:300] + "..."
+
+    rows = [[InlineKeyboardButton("✏️ Set Rules", callback_data="settings_filename_replace_set")]]
+    if settings.get('filename_replacements'):
+        rows.append([InlineKeyboardButton("❌ Clear Rules", callback_data="settings_filename_replace_clear")])
+    rows.append([InlineKeyboardButton("🔙 Back", callback_data="settings_replace_words")])
+
     await callback_query.message.edit_text(
-        f"🔄 **Filename Word Replacements**\n\n"
-        f"**Current Rules:**\n`{rules}`\n\n"
-        f"Format: `old:new | old2:new2 | remove`",
-        reply_markup=keyboard
+        f"🔄 <b>Filename Word Replacements</b>\n\n"
+        f"<b>Current Rules:</b>\n<code>{html.escape(rules, quote=False)}</code>\n\n"
+        f"Format: <code>old:new | old2:new2 | remove</code>",
+        reply_markup=InlineKeyboardMarkup(rows),
+        parse_mode=ParseMode.HTML,
     )
     await callback_query.answer()
 
 
-@Client.on_message(filters.private & filters.text & ~filters.command(["settings", "cancel", "start", "help", "unzip", "myplan", "premium", "redeem"]), group=10)
+@Client.on_message(filters.private & filters.text & ~filters.regex(r"^/"), group=10)
 async def handle_user_input(client: Client, message: Message):
     """Handle user text input for settings configuration"""
     user_id = message.from_user.id
@@ -451,23 +457,18 @@ async def handle_user_input(client: Client, message: Message):
     
     if waiting_for == "caption":
         # Save caption with formatting entities
-        caption = message.text or message.caption
-        entities = message.entities or message.caption_entities or []
-        
-        # Convert entities to dict format for storage
-        entities_dict = [
-            {
-                "type": entity.type,
-                "offset": entity.offset,
-                "length": entity.length
-            }
-            for entity in entities
-        ] if entities else None
-        
-        update_user_settings(user_id, {
-            "custom_caption": caption,
-            "caption_entities": entities_dict
-        })
+        caption_html = message.text.html if message.text else ""
+        if len(message.text or "") > 1024:
+            await message.reply_text("❌ Caption is too long (Telegram allows 1024 characters). Send a shorter one, or /cancel.")
+            return
+
+        if not update_user_settings(user_id, {
+            "custom_caption": caption_html,
+            "custom_caption_html": True,
+            "caption_entities": None
+        }):
+            await message.reply_text("❌ Could not save the caption, please try again.")
+            return
         
         del user_input_states[user_id]
         
@@ -482,7 +483,7 @@ async def handle_user_input(client: Client, message: Message):
         update_user_settings(user_id, {"filename_prefix": prefix})
         del user_input_states[user_id]
         
-        await message.reply_text(f"✅ Prefix set to: `{prefix}`\n\nA space will be added after it automatically.")
+        await message.reply_text(f"✅ Prefix set to: <code>{html.escape(prefix, quote=False)}</code>\n\nA space will be added after it automatically.", parse_mode=ParseMode.HTML)
         
         settings = get_user_settings(user_id)
         await message.reply_text(
@@ -495,7 +496,7 @@ async def handle_user_input(client: Client, message: Message):
         update_user_settings(user_id, {"filename_suffix": suffix})
         del user_input_states[user_id]
         
-        await message.reply_text(f"✅ Suffix set to: `{suffix}`\n\nA space will be added before it automatically.")
+        await message.reply_text(f"✅ Suffix set to: <code>{html.escape(suffix, quote=False)}</code>\n\nA space will be added before it automatically.", parse_mode=ParseMode.HTML)
         
         settings = get_user_settings(user_id)
         await message.reply_text(
@@ -508,7 +509,7 @@ async def handle_user_input(client: Client, message: Message):
         update_user_settings(user_id, {"caption_replacements": rules})
         del user_input_states[user_id]
         
-        await message.reply_text(f"✅ Caption replacement rules set:\n`{rules}`")
+        await message.reply_text(f"✅ Caption replacement rules set:\n<code>{html.escape(rules, quote=False)}</code>", parse_mode=ParseMode.HTML)
         
         settings = get_user_settings(user_id)
         await message.reply_text(
@@ -521,7 +522,7 @@ async def handle_user_input(client: Client, message: Message):
         update_user_settings(user_id, {"filename_replacements": rules})
         del user_input_states[user_id]
         
-        await message.reply_text(f"✅ Filename replacement rules set:\n`{rules}`")
+        await message.reply_text(f"✅ Filename replacement rules set:\n<code>{html.escape(rules, quote=False)}</code>", parse_mode=ParseMode.HTML)
         
         settings = get_user_settings(user_id)
         await message.reply_text(
@@ -530,7 +531,7 @@ async def handle_user_input(client: Client, message: Message):
         )
 
 
-@Client.on_message(filters.private & (filters.photo | filters.document) & ~filters.command(["settings", "cancel", "start", "help", "unzip"]), group=10)
+@Client.on_message(filters.private & (filters.photo | filters.document), group=10)
 async def handle_photo_input(client: Client, message: Message):
     """Handle photo/document input for thumbnail"""
     user_id = message.from_user.id
@@ -568,19 +569,3 @@ async def handle_photo_input(client: Client, message: Message):
         get_settings_status_text(settings),
         reply_markup=get_main_menu_keyboard()
     )
-
-
-@Client.on_message(filters.command("cancel") & filters.private)
-async def handle_cancel_input(client: Client, message: Message):
-    """Handle cancel command to abort input"""
-    user_id = message.from_user.id
-    
-    if user_id in user_input_states:
-        del user_input_states[user_id]
-        await message.reply_text("❌ Input cancelled.")
-        
-        settings = get_user_settings(user_id)
-        await message.reply_text(
-            get_settings_status_text(settings),
-            reply_markup=get_main_menu_keyboard()
-        )

@@ -183,3 +183,45 @@ def get_file_type(filename):
         return 'video'
     else:
         return 'document'
+
+
+def safe_output_name(original, transformed):
+    """Use the transformed name only if it is still a usable file name"""
+    name = os.path.basename((transformed or "").replace("\\", "/")).strip()
+    name = re.sub(r'[\x00-\x1f]', "", name)
+    if not name or name in (".", "..") or not name.rsplit(".", 1)[0].strip():
+        return original
+    return name[:200]
+
+
+def _replace_outside_tags(text, rules_string):
+    """Apply replacements to an HTML caption without touching the tags"""
+    parts = re.split(r"(<[^>]+>)", text)
+    return "".join(
+        part if part.startswith("<") and part.endswith(">") else apply_replacements(part, rules_string)
+        for part in parts
+    )
+
+
+def render_caption(settings, file_info):
+    """
+    Build the HTML caption for an uploaded file, or None.
+    New captions are saved as HTML (custom_caption_html=True); older ones are plain text.
+    """
+    import html
+
+    template = settings.get('custom_caption')
+    if not template:
+        return None
+
+    if not settings.get('custom_caption_html'):
+        template = html.escape(template, quote=False)
+
+    values = {key: html.escape(str(file_info.get(key, '')), quote=False)
+              for key in ('filename', 'size', 'extension', 'caption')}
+    caption = substitute_caption_variables(template, values)
+
+    if settings.get('caption_replacements'):
+        caption = _replace_outside_tags(caption, settings['caption_replacements'])
+
+    return caption.strip() or None

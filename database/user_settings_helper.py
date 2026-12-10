@@ -6,6 +6,7 @@ def get_default_settings():
     return {
         "upload_as_document": True,
         "custom_caption": None,
+        "custom_caption_html": False,  # True: custom_caption is HTML
         "caption_entities": None,
         "thumbnail": None,
         "caption_replacements": "",

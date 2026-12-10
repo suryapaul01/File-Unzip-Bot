@@ -1,37 +1,29 @@
 from pyrogram import Client, filters
 from pyrogram.types import Message
-from database.database import users_collection
 from config import START_MESSAGE
-from datetime import datetime
+from utils.quota_manager import register_user
+
+
+@Client.on_message(filters.private & filters.incoming, group=-1)
+async def track_user(client: Client, message: Message):
+    """Register every user who messages the bot (runs before all other handlers)"""
+    if message.from_user and not message.from_user.is_bot:
+        try:
+            register_user(message.from_user)
+        except Exception as e:
+            print(f"Could not save user {message.from_user.id}: {e}")
+
+
+@Client.on_callback_query(group=-1)
+async def track_callback_user(client: Client, callback_query):
+    if callback_query.from_user:
+        try:
+            register_user(callback_query.from_user)
+        except Exception as e:
+            print(f"Could not save user {callback_query.from_user.id}: {e}")
 
 
 @Client.on_message(filters.command("start") & filters.private)
 async def start_command(client: Client, message: Message):
     """Handle /start command"""
-    user_id = message.from_user.id
-    username = message.from_user.username
-    first_name = message.from_user.first_name
-    
-    # Check if user exists
-    user = users_collection.find_one({"id": user_id})
-    
-    if not user:
-        # Create new user
-        users_collection.insert_one({
-            "id": user_id,
-            "username": username,
-            "first_name": first_name,
-            "join_date": datetime.utcnow(),
-            "tier": "free",
-            "daily_count": 0,
-            "last_reset": datetime.utcnow(),
-            "is_banned": False
-        })
-    else:
-        # Update user info and unban if they're back
-        users_collection.update_one(
-            {"id": user_id},
-            {"$set": {"username": username, "first_name": first_name, "is_banned": False}}
-        )
-    
     await message.reply_text(START_MESSAGE)

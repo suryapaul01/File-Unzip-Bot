@@ -4,7 +4,9 @@ from database.database import (users_collection, downloads_collection, force_sub
                                 bot_config_collection, redeem_codes_collection)
 from config import ADMINS, MAX_FORCE_SUB_CHANNELS
 from datetime import datetime, timedelta
-from utils.helpers import format_size, format_date
+from utils.helpers import format_size, format_date, esc, reply_long
+from pyrogram.enums import ParseMode
+from pyrogram.errors import FloodWait, UserIsBlocked, InputUserDeactivated, PeerIdInvalid, UserDeactivated
 from plugins.cancel import get_active_processes
 import random
 import string
@@ -56,7 +58,8 @@ async def admin_panel(client: Client, message: Message):
     text += "• /processes - View ongoing processes\n\n"
     
     text += "**Broadcasting:**\n"
-    text += "• /broadcast - Broadcast message (reply to message)\n\n"
+    text += "• /broadcast - Broadcast message (reply to message)\n"
+    text += "• /cancel - Stop a step that is waiting for input\n\n"
     
     await message.reply_text(text)
 
@@ -98,6 +101,7 @@ async def generate_codes_callback(client: Client, callback_query: CallbackQuery)
     if data == "gen_cancel":
         await callback_query.message.edit_text("❌ Code generation cancelled.")
         admin_states.pop(user_id, None)
+        await callback_query.answer()
         return
     
     # Handle plan type selection
@@ -117,11 +121,15 @@ async def generate_codes_callback(client: Client, callback_query: CallbackQuery)
             "Select validity duration:",
             reply_markup=keyboard
         )
+        await callback_query.answer()
         return
     
     # Handle duration selection
     if data.startswith("gen_dur_"):
         duration = int(data.split("_")[-1])
+        if user_id not in admin_states or "plan_type" not in admin_states[user_id]:
+            await callback_query.answer("Session expired, send /generate again", show_alert=True)
+            return
         admin_states[user_id]["duration"] = duration
         
         await callback_query.message.edit_text(
@@ -132,10 +140,11 @@ async def generate_codes_callback(client: Client, callback_query: CallbackQuery)
         
         # Set state to wait for count
         admin_states[user_id]["waiting_for_count"] = True
+        await callback_query.answer()
         return
 
 
-@Client.on_message(filters.text & filters.private & ~filters.command(["start", "help", "unzip", "myplan", "premium", "redeem", "cancel", "admin", "generate", "listcodes", "broadcast", "exportusers", "processes", "addpremium", "removepremium", "addforcesub", "removeforcesub", "listforcesub", "setlogchannel", "stats", "premiumusers", "setupi", "settings"]))
+@Client.on_message(filters.text & filters.private & ~filters.regex(r"^/"))
 async def handle_code_count(client: Client, message: Message):
     """Handle code count input"""
     user_id = message.from_user.id
@@ -148,7 +157,7 @@ async def handle_code_count(client: Client, message: Message):
         return
     
     try:
-        count = int(message.text)
+        count = int(message.text.strip())
         
         if count < 1 or count > 50:
             await message.reply_text("❌ Please enter a number between 1 and 50.")
@@ -204,13 +213,14 @@ async def list_codes_command(client: Client, message: Message):
         await message.reply_text("❌ This command is for admins only!")
         return
     
-    codes = list(redeem_codes_collection.find().limit(50))
+    codes = list(redeem_codes_collection.find().sort("created_date", -1).limit(50))
     
     if not codes:
         await message.reply_text("📋 No redeem codes generated yet.")
         return
     
-    text = "📋 **Redeem Codes** (Last 50)\n\n"
+    available = redeem_codes_collection.count_documents({"is_used": {"$ne": True}})
+    text = f"📋 **Redeem Codes** (Last 50, {available} available in total)\n\n"
     
     for code in codes:
         status = "✅ Used" if code.get('is_used') else "🟢 Available"
@@ -221,7 +231,7 @@ async def list_codes_command(client: Client, message: Message):
             text += f"Used by: {code.get('used_by')}\n"
         text += "\n"
     
-    await message.reply_text(text)
+    await reply_long(message, text)
 
 
 @Client.on_message(filters.command("broadcast") & filters.private)
@@ -239,61 +249,74 @@ async def broadcast_command(client: Client, message: Message):
         )
         return
     
-    users = list(users_collection.find({"is_banned": {"$ne": True}}))
-    total_users = len(users)
-    
+    if admin_states.get("broadcast_running"):
+        await message.reply_text("⏳ A broadcast is already running. Wait for it to finish.")
+        return
+
+    users = [u["id"] for u in users_collection.find({"is_banned": {"$ne": True}}, {"id": 1}) if u.get("id")]
     status_msg = await message.reply_text(
-        f"📤 **Broadcasting...**\n\n"
-        f"Total users: {total_users}\n"
-        f"Progress: 0/{total_users}\n"
-        f"Success: 0\n"
-        f"Failed: 0\n"
-        f"Banned: 0"
+        f"📤 **Broadcasting...**\n\nTotal users: {len(users)}\nProgress: 0/{len(users)}"
     )
-    
-    success = 0
-    failed = 0
-    banned = 0
-    
-    for idx, user in enumerate(users, 1):
-        try:
-            await message.reply_to_message.copy(user['id'])
-            success += 1
-            await asyncio.sleep(0.05)  # Small delay to avoid flooding
-        except Exception as e:
-            error_msg = str(e).lower()
-            if 'blocked' in error_msg or 'user is deactivated' in error_msg or 'forbidden' in error_msg:
-                # Mark user as banned
-                users_collection.update_one(
-                    {"id": user['id']},
-                    {"$set": {"is_banned": True}}
-                )
-                banned += 1
-            else:
-                failed += 1
-        
-        # Update status every 10 users
-        if idx % 10 == 0 or idx == total_users:
-            try:
-                await status_msg.edit_text(
-                    f"📤 **Broadcasting...**\n\n"
-                    f"Total users: {total_users}\n"
-                    f"Progress: {idx}/{total_users}\n"
-                    f"Success: {success}\n"
-                    f"Failed: {failed}\n"
-                    f"Banned: {banned}"
-                )
-            except:
-                pass
-    
-    await status_msg.edit_text(
-        f"✅ **Broadcast Complete!**\n\n"
-        f"**Total Users:** {total_users}\n"
-        f"**Success:** {success}\n"
-        f"**Failed:** {failed}\n"
-        f"**Banned/Blocked:** {banned}\n\n"
-        f"Banned users have been marked and won't receive future broadcasts."
-    )
+    admin_states["broadcast_running"] = True
+    asyncio.create_task(run_broadcast(message.reply_to_message, users, status_msg))
+
+
+async def run_broadcast(source, users, status_msg):
+    """Copy the message to every user; mark blocked/deleted accounts so they are skipped next time"""
+    total_users = len(users)
+    success = failed = banned = 0
+    try:
+        for idx, user_id in enumerate(users, 1):
+            for _ in range(3):
+                try:
+                    await source.copy(user_id)
+                    success += 1
+                    break
+                except FloodWait as e:
+                    await asyncio.sleep(e.value + 1)
+                except (UserIsBlocked, InputUserDeactivated, UserDeactivated):
+                    users_collection.update_one({"id": user_id}, {"$set": {"is_banned": True}})
+                    banned += 1
+                    break
+                except PeerIdInvalid:
+                    failed += 1
+                    break
+                except Exception as e:
+                    text = str(e).upper()
+                    if "USER_IS_BLOCKED" in text or "DEACTIVATED" in text or "BOT_BLOCKED" in text:
+                        users_collection.update_one({"id": user_id}, {"$set": {"is_banned": True}})
+                        banned += 1
+                    else:
+                        failed += 1
+                    break
+            await asyncio.sleep(0.05)
+
+            if idx % 25 == 0:
+                try:
+                    await status_msg.edit_text(
+                        f"📤 **Broadcasting...**\n\n"
+                        f"Total users: {total_users}\n"
+                        f"Progress: {idx}/{total_users}\n"
+                        f"Success: {success}\n"
+                        f"Failed: {failed}\n"
+                        f"Blocked/Deleted: {banned}"
+                    )
+                except Exception:
+                    pass
+    finally:
+        admin_states.pop("broadcast_running", None)
+
+    try:
+        await status_msg.edit_text(
+            f"✅ **Broadcast Complete!**\n\n"
+            f"**Total Users:** {total_users}\n"
+            f"**Success:** {success}\n"
+            f"**Failed:** {failed}\n"
+            f"**Banned/Blocked:** {banned}\n\n"
+            f"Blocked/deleted accounts have been marked and won't receive future broadcasts."
+        )
+    except Exception:
+        pass
 
 
 @Client.on_message(filters.command("exportusers") & filters.private)
@@ -320,20 +343,21 @@ async def export_users_command(client: Client, message: Message):
             user.get('id', ''),
             user.get('username', ''),
             user.get('first_name', ''),
-            user.get('join_date', '').strftime('%Y-%m-%d %H:%M:%S') if user.get('join_date') else '',
+            user['join_date'].strftime('%Y-%m-%d %H:%M:%S') if isinstance(user.get('join_date'), datetime) else '',
             user.get('tier', 'free'),
-            user.get('premium_expiry', '').strftime('%Y-%m-%d %H:%M:%S') if user.get('premium_expiry') else '',
+            user['premium_expiry'].strftime('%Y-%m-%d %H:%M:%S') if isinstance(user.get('premium_expiry'), datetime) else '',
             user.get('daily_count', 0),
             user.get('is_banned', False)
         ])
     
     # Convert to bytes
     output.seek(0)
-    csv_bytes = output.getvalue().encode('utf-8')
+    csv_file = io.BytesIO(output.getvalue().encode('utf-8-sig'))
+    csv_file.name = "users.csv"
     
     # Send file
     await message.reply_document(
-        document=io.BytesIO(csv_bytes),
+        document=csv_file,
         file_name=f"users_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
         caption=f"📊 **User Data Export**\n\nTotal Users: {len(users)}"
     )
@@ -360,10 +384,12 @@ async def processes_command(client: Client, message: Message):
         text += f"👤 **User ID:** `{process['user_id']}`\n"
         text += f"📁 **Type:** {process.get('type', 'Unknown')}\n"
         if process.get('filename'):
-            text += f"📄 **File:** {process['filename']}\n"
+            text += f"📄 **File:** {esc(process['filename'])}\n"
+        if process.get('status'):
+            text += f"⏳ **Status:** {process['status']}\n"
         text += "\n"
     
-    await message.reply_text(text)
+    await reply_long(message, text)
 
 
 # Keep existing premium management commands
@@ -382,7 +408,7 @@ async def add_premium_command(client: Client, message: Message):
                 "**Format:** `/addpremium <user_id> <plan_type> <duration>`\n\n"
                 "**Example:** `/addpremium 123456789 premium 30`\n\n"
                 "**Plan Types:** `premium`, `ultra_premium`\n"
-                "**Duration:** `1`, `7`, `30` (days)"
+                "**Duration:** number of days, e.g. `1`, `7`, `30`"
             )
             return
         
@@ -394,8 +420,8 @@ async def add_premium_command(client: Client, message: Message):
             await message.reply_text("❌ Plan type must be 'premium' or 'ultra_premium'!")
             return
         
-        if duration_days not in [1, 7, 30]:
-            await message.reply_text("❌ Duration must be 1, 7, or 30 days!")
+        if not 1 <= duration_days <= 3650:
+            await message.reply_text("❌ Duration must be between 1 and 3650 days!")
             return
         
         user = users_collection.find_one({"id": target_user_id})
@@ -404,34 +430,10 @@ async def add_premium_command(client: Client, message: Message):
             await message.reply_text(f"❌ User {target_user_id} not found in database!\nThey need to /start the bot first.")
             return
         
-        # Get current user tier and expiry
-        current_tier = user.get('tier', 'free')
-        current_expiry = user.get('premium_expiry')
-        
-        # Define tier hierarchy
-        tier_hierarchy = {'free': 0, 'premium': 1, 'ultra_premium': 2}
-        new_tier_level = tier_hierarchy.get(plan_type, 0)
-        current_tier_level = tier_hierarchy.get(current_tier, 0)
-        
-        # Determine action: upgrade, extend, or replace
-        if new_tier_level > current_tier_level:
-            # UPGRADE: New plan is better, replace current plan
-            premium_expiry = datetime.utcnow() + timedelta(days=duration_days)
-            action = "upgraded"
-        elif new_tier_level == current_tier_level and current_tier != 'free':
-            # EXTEND: Same tier, extend from current expiry
-            if current_expiry and current_expiry > datetime.utcnow():
-                # Extend from existing expiry
-                premium_expiry = current_expiry + timedelta(days=duration_days)
-                action = "extended"
-            else:
-                # Expired or no expiry, start fresh
-                premium_expiry = datetime.utcnow() + timedelta(days=duration_days)
-                action = "activated"
-        else:
-            # NEW or DOWNGRADE (treat as new)
-            premium_expiry = datetime.utcnow() + timedelta(days=duration_days)
-            action = "activated"
+        from plugins.redeem import apply_plan
+        premium_expiry, action = apply_plan(user, plan_type, duration_days)
+        if action == "extended" and user.get('tier') == 'ultra_premium':
+            plan_type = 'ultra_premium'
         
         # Update user tier
         users_collection.update_one(
@@ -602,9 +604,20 @@ async def add_force_sub_command(client: Client, message: Message):
             "added_date": datetime.utcnow()
         }
         
-        # Add username if it's a public channel
+        # Add username if it's a public channel, otherwise an invite link
         if channel_username:
             channel_data["username"] = channel_username
+        else:
+            try:
+                channel_data["invite_link"] = chat.invite_link or await client.export_chat_invite_link(channel_id)
+            except Exception as e:
+                await message.reply_text(
+                    "❌ **Bot Must Be Admin!**\n\n"
+                    "This is a private channel, so the bot needs admin rights with "
+                    "'Invite users via link' to give users a join link.\n\n"
+                    f"Error: {esc(e)}"
+                )
+                return
         
         # Add channel
         force_sub_channels_collection.insert_one(channel_data)
@@ -690,7 +703,7 @@ async def list_force_sub_command(client: Client, message: Message):
     text = f"📋 **Force Subscription Channels** ({len(channels)}/{MAX_FORCE_SUB_CHANNELS})\n\n"
     
     for idx, channel in enumerate(channels, 1):
-        text += f"{idx}. **{channel.get('channel_title', 'Unknown')}**\n"
+        text += f"{idx}. **{esc(channel.get('channel_title', 'Unknown'))}**\n"
         text += f"   ID: `{channel['channel_id']}`\n"
         text += f"   Added: {format_date(channel.get('added_date'))}\n\n"
     
@@ -713,7 +726,11 @@ async def set_log_channel_command(client: Client, message: Message):
             )
             return
         
-        channel_id = int(parts[1])
+        try:
+            channel_id = int(parts[1])
+        except ValueError:
+            await message.reply_text("❌ Channel ID must be a number like `-1001234567890`")
+            return
         
         # Test if bot can send to channel
         try:
@@ -778,12 +795,12 @@ async def premium_users_command(client: Client, message: Message):
         plan_name = user['tier'].replace('_', ' ').title()
         
         text += f"{idx}. {plan_emoji} **{plan_name}**\n"
-        text += f"   **Name:** {user.get('first_name', 'Unknown')}\n"
-        text += f"   **Username:** @{user.get('username', 'N/A')}\n"
+        text += f"   **Name:** {esc(user.get('first_name') or 'Unknown')}\n"
+        text += f"   **Username:** {('@' + user['username']) if user.get('username') else 'N/A'}\n"
         text += f"   **User ID:** `{user['id']}`\n"
         text += f"   **Expires:** {format_date(user.get('premium_expiry'))}\n\n"
     
-    await message.reply_text(text)
+    await reply_long(message, text)
 
 
 @Client.on_message(filters.command("stats") & filters.private)
